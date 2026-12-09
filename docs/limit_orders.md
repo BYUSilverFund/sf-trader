@@ -62,7 +62,7 @@ Quotes are live if the account has a market data subscription and delayed otherw
 Cancelling and repricing is sound when alpha is decaying and the market has moved away. It has three rules:
 
 - **Reprice only the remainder.** Partial fills are already in your holdings, so a refresh diffs against the saved targets.
-- **Keep the targets fixed.** A refresh doesn't rerun the optimizer. Rerunning it mid-day would change the portfolio you are trading, not just the prices.
+- **Keep the targets fixed.** A refresh doesn't reload the optimal weights. It reuses the target shares saved in `portfolio.csv`, so only the prices change, not the portfolio you are trading.
 - **Never stack orders.** New orders on top of working ones trade the same shares twice, so `sf-trader` refuses to write a file while any order is working.
 
 `sf-trader` never cancels anything, so you do that step in TWS.
