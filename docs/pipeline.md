@@ -12,7 +12,7 @@ How `python -m sf_trader --config config.yaml` works, what it reads and writes, 
 | 4 | Combine the signals | `combine.py` |
 | 5 | Remove `do_not_trade` names | `universe.py` |
 | 6 | Stop if TWS has working orders, then read positions and capital | `ibkr.py` |
-| 7 | Optimize | `optimize.py` |
+| 7 | Optimize active weights against the Russell 3000 | `optimize.py` |
 | 8 | Fetch quotes, fix target shares, write `portfolio.csv`, diff against holdings, set limit prices and write `orders.csv` | `ibkr.py`, `orders.py` |
 | 9 | Compute metrics and write the charts | `metrics.py`, `charts.py` |
 
@@ -79,7 +79,7 @@ constraints:
   full_investment: true
   no_buying_on_margin: true
   unit_beta: true
-  risk_aversion: 1.5
+  target_active_risk: 0.05
   weight_decimals: 4
 orders:
   limit_aggressiveness: 0.25
@@ -99,14 +99,12 @@ ibkr:
 | `combination_strategy` | Yes | `equal_weight`. A signal missing for a name counts as 0 |
 | `do_not_trade` | No | Tickers that are never traded |
 | `universe.min_price` | Yes | Names must close above this |
-| `constraints.risk_aversion` | Yes | Optimizer gamma |
+| `constraints.target_active_risk` | Yes | Annualized tracking error vs the Russell 3000, between 0 and 1. The optimizer maximizes alpha up to this risk |
 | `constraints.long_only` | No | No short positions |
 | `constraints.full_investment` | No | Weights sum to 1. Final weights are rescaled because the solver meets this only approximately |
 | `constraints.no_buying_on_margin` | No | Weights sum to at most 1 |
 | `constraints.unit_beta` | No | Portfolio beta of 1 |
-| `constraints.zero_beta` | No | Portfolio beta of 0. Can't be combined with `unit_beta` |
-| `constraints.zero_investment` | No | Weights sum to 0. Can't be combined with `full_investment` |
-| `constraints.max_weight` | No | Largest weight per name, above 0 and up to 1 |
+| `constraints.max_weight` | No | Largest total weight per name, above 0 and up to 1. It can force an underweight in a name whose benchmark weight is above it |
 | `constraints.weight_decimals` | No | Weights are rounded to this many decimals, and smaller weights are dropped. Default 4 |
 | `orders.limit_aggressiveness` | Yes | `α` in the limit price formula, from 0 to 1 |
 | `orders.min_trade_value` | Yes | Smallest trade in dollars |
@@ -115,18 +113,35 @@ ibkr:
 | `orders.refresh_aggressiveness` | No | `α` for `--refresh`, from 0 to 1. Default 0.75. `--aggressiveness` overrides it |
 | `ibkr.host`, `ibkr.port`, `ibkr.client_id` | Yes | TWS connection |
 
-### Tuning risk aversion
-Alphas are in decimal space, the same as the covariance matrix. Values from older configs, such as `gamma: 100`, don't carry over because those alphas were 100 times larger.
+### The optimizer
+`optimize.py` calls `sf_quant.optimizer.dynamic_mve_optimizer` (sf-quant 0.2.10 or later). It solves for active weights `h` against `b`, the cap weights of the tradeable names, renormalized to sum to 1:
 
-On the 2026-10-30 data:
+- maximize `α'h` subject to `h'Vh ≤ target_active_risk²`
+- every constraint flag applies to the total weights `h + b`, so `long_only` means `h ≥ −b`
+- `V` is the Barra factor model, `B F B' + diag(D)`, in decimal space
 
-| `risk_aversion` | Active risk | Positions |
-|---|---|---|
-| 1.0 | 6.2% | 62 |
-| 1.5 | 5.0% | 88 |
-| 3.2 | 3.2% | 136 |
-| 10 | 1.8% | 281 |
-| 100 | 1.2% | 837 |
+The run prints the predicted active risk and the risk aversion that the target implies. Alphas are in decimal space, the same as the risk model.
+
+Only `long_only`, `full_investment`, `no_buying_on_margin`, `unit_beta` and `max_weight` are supported. The old `risk_aversion`, `zero_beta` and `zero_investment` keys stop the run with an explanation.
+
+### Tuning the active-risk target
+With long-only and full investment, overweights have to be paid for by underweights, and a name can't go below 0. Most Russell 3000 names have benchmark weights of a basis point or two, so the cheapest way to pay for overweights is to sell small names to zero. The tracking-error target therefore sets the position count. At a given level of active risk the result is about what the old total-risk optimizer gave, because both are bound by the long-only constraint.
+
+On the 2026-12-03 alphas (2,614 tradeable names, $1M capital, `weight_decimals: 4`):
+
+| `target_active_risk` | Positions | Implied risk aversion | Names dropped below 1bp |
+|---|---|---|---|
+| 0.5% | 643 | 80 | 1,671 |
+| 0.75% | 482 | 36 | 50 |
+| 1% | 372 | 21 | 26 |
+| 1.5% | 270 | 11 | 9 |
+| 2% | 202 | 7 | 9 |
+| 3% | 133 | 4 | 2 |
+| 4% | 107 | 2 | 0 |
+| 5% | 91 | 1.6 | 1 |
+| 6% | 75 | 1 | 1 |
+
+Below about 0.5%, unit beta becomes infeasible, because the tradeable universe has a beta of about 0.98. At low targets many names fall under the `weight_decimals` floor. Lowering it to 5 keeps them, though each such position is worth only about $10 at $1M of capital, which is below `orders.min_trade_value`.
 
 ## Data
 Tables live under `$ROOT/groups/grp_quant/database/$DATABASE/`, and sf-trader only reads them.
@@ -180,7 +195,7 @@ Market data requests are grouped into batches of 90 to stay under the default li
 | `Failed to connect to TWS` | TWS is closed, or the API is off or on another port | Open TWS and check its API settings against `ibkr.port` |
 | `No response from TWS` | TWS is connected but not answering | Check that TWS is logged in, then run again |
 | Client id already in use | Another API session is connected | Close it or change `ibkr.client_id` |
-| `Optimizer returned no solution` | Constraints can't all be met | Relax the constraints, starting with `max_weight` |
+| `Optimizer failed: ... infeasible` or `returned no solution` | Constraints can't all be met within the active-risk target | Raise `target_active_risk`, or relax `max_weight` |
 | `skipped N tickers with no usable quote` | Market closed, or no market data for those names | Run during market hours and check the tickers |
 | `orders.csv` has only a header | Every ticker was skipped, or holdings already match targets | Read the run's warnings |
 | `<signal> covers only N% of the universe` | The signal is missing for many names | Check the pipeline. The run continues and counts missing values as 0 |

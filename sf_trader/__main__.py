@@ -90,13 +90,27 @@ def run(config: Config) -> None:
         print(f"Capital ${capital:,.2f}, {positions.height} current positions")
 
         barrids = tradeable["barrid"].to_list()
-        print(f"Optimizing {len(barrids)} names...")
-        portfolio = optimize_portfolio(
+        print(
+            f"Optimizing {len(barrids)} names against the cap-weighted universe, "
+            f"target active risk {config.constraints.target_active_risk:.2%}..."
+        )
+        result = optimize_portfolio(
             tradeable,
-            data.load_covariance_matrix(alpha_date, barrids),
+            data.load_factor_model(alpha_date, barrids),
             config.constraints,
             capital,
         )
+        portfolio = result.portfolio
+        print(
+            f"Optimizer: predicted active risk {result.predicted_active_risk:.2%}, "
+            f"implied risk aversion {result.implied_risk_aversion:,.1f}"
+        )
+        if result.dropped_names:
+            print(
+                f"Dropped {result.dropped_names} names below "
+                f"{10**-config.constraints.weight_decimals:.4%} weight "
+                f"({result.dropped_weight:.2%} of the portfolio)"
+            )
 
         tickers = sorted(set(portfolio["ticker"]) | set(positions["ticker"]) - set(config.do_not_trade))
         print(f"Fetching quotes for {len(tickers)} tickers...")

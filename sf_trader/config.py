@@ -13,13 +13,16 @@ class ConfigError(Exception):
 
 @dataclass(frozen=True)
 class Constraints:
-    risk_aversion: float
+    """The optimizer works on active weights against the Russell 3000.
+
+    Every flag applies to total weights (active plus benchmark).
+    """
+
+    target_active_risk: float
     long_only: bool = False
     full_investment: bool = False
     no_buying_on_margin: bool = False
     unit_beta: bool = False
-    zero_beta: bool = False
-    zero_investment: bool = False
     max_weight: float | None = None
     weight_decimals: int = 4
 
@@ -76,33 +79,37 @@ def _integer(value: object, name: str) -> int:
 
 
 def _parse_constraints(raw: dict) -> Constraints:
-    flags = {
-        "long_only",
-        "full_investment",
-        "no_buying_on_margin",
-        "unit_beta",
-        "zero_beta",
-        "zero_investment",
-    }
+    flags = {"long_only", "full_investment", "no_buying_on_margin", "unit_beta"}
+    section = raw.get("constraints")
+    if isinstance(section, dict):
+        if "risk_aversion" in section:
+            raise ConfigError(
+                "'constraints.risk_aversion' was replaced by 'constraints.target_active_risk' "
+                "(annualized tracking error vs the Russell 3000, e.g. 0.05)"
+            )
+        if removed := {"zero_beta", "zero_investment"} & set(section):
+            raise ConfigError(
+                f"{sorted(removed)} are no longer supported: the optimizer works on active "
+                "weights against the benchmark, so only total-portfolio constraints apply"
+            )
     section = _section(
         raw,
         "constraints",
-        flags | {"risk_aversion", "max_weight", "weight_decimals"},
-        {"risk_aversion"},
+        flags | {"target_active_risk", "max_weight", "weight_decimals"},
+        {"target_active_risk"},
     )
 
     for flag in flags & set(section):
         if not isinstance(section[flag], bool):
             raise ConfigError(f"'constraints.{flag}' must be true or false")
 
-    if section.get("full_investment") and section.get("zero_investment"):
-        raise ConfigError("'full_investment' and 'zero_investment' cannot both be true")
-    if section.get("unit_beta") and section.get("zero_beta"):
-        raise ConfigError("'unit_beta' and 'zero_beta' cannot both be true")
-
-    risk_aversion = _number(section["risk_aversion"], "constraints.risk_aversion")
-    if risk_aversion <= 0:
-        raise ConfigError("'constraints.risk_aversion' must be positive")
+    target_active_risk = _number(
+        section["target_active_risk"], "constraints.target_active_risk"
+    )
+    if not 0 < target_active_risk < 1:
+        raise ConfigError(
+            "'constraints.target_active_risk' must be in (0, 1), e.g. 0.05 for 5%"
+        )
 
     max_weight = section.get("max_weight")
     if max_weight is not None:
@@ -117,7 +124,7 @@ def _parse_constraints(raw: dict) -> Constraints:
         raise ConfigError("'constraints.weight_decimals' must be at least 1")
 
     return Constraints(
-        risk_aversion=risk_aversion,
+        target_active_risk=target_active_risk,
         max_weight=max_weight,
         weight_decimals=weight_decimals,
         **{flag: section[flag] for flag in flags & set(section)},

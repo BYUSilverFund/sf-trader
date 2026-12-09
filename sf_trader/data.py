@@ -1,4 +1,5 @@
 import datetime as dt
+from dataclasses import dataclass
 
 import dataframely as dy
 import numpy as np
@@ -105,3 +106,31 @@ def load_covariance_matrix(alpha_date: dt.date, barrids: list[str]) -> np.ndarra
         .drop("barrid")
         .to_numpy()
     )
+
+
+@dataclass(frozen=True)
+class FactorModel:
+    """Barra risk model pieces in decimal space, rows in the order of sorted barrids.
+
+    Asset covariance is exposures @ covariance @ exposures.T + diag(specific_variance).
+    """
+
+    exposures: np.ndarray
+    covariance: np.ndarray
+    specific_variance: np.ndarray
+
+
+def load_factor_model(alpha_date: dt.date, barrids: list[str]) -> FactorModel:
+    barrids = sorted(barrids)
+    exposures, covariance, specific_variance = sfd.construct_factor_model_components(
+        alpha_date, barrids
+    )
+    # sf-quant drops barrids without exposures instead of failing, which would
+    # silently misalign every row after the first missing one.
+    if exposures.shape[0] != len(barrids) or specific_variance.shape[0] != len(barrids):
+        raise DataError(
+            f"Risk model covers {exposures.shape[0]} of {len(barrids)} names on {alpha_date}"
+        )
+    if np.isnan(covariance).any() or np.isnan(specific_variance).any():
+        raise DataError(f"Risk model on {alpha_date} has missing values")
+    return FactorModel(exposures, covariance, specific_variance)

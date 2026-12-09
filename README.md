@@ -9,24 +9,16 @@ For how the pipeline works, the full config reference and troubleshooting, see [
 ## Setup
 You only need to do this once.
 
-1. Install dependencies:
+1. Download [IBKR Trader Workstation (TWS)](https://www.interactivebrokers.com/en/trading/download-tws.php?p=latest), using the "latest" version.
+
+2. Download the [IBKR TWS API](https://interactivebrokers.github.io/#), also the "latest" version, and move the `IBJts` folder to the repository root. `pyproject.toml` installs `ibapi` from `IBJts/source/pythonclient`, so it has to be there before the next step.
+
+3. Install dependencies, `ibapi` included:
 
 ```bash
 uv sync
 source .venv/bin/activate
 ```
-
-2. Download [IBKR Trader Workstation (TWS)](https://www.interactivebrokers.com/en/trading/download-tws.php?p=latest), using the "latest" version.
-
-3. Download the [IBKR TWS API](https://interactivebrokers.github.io/#), also the "latest" version. Move the `IBJts` folder to the repository root and install it into the virtual environment:
-
-```bash
-cd IBJts/source/pythonclient
-python setup.py install
-cd ../../..
-```
-
-`ibapi` isn't in `uv.lock`, so a plain `uv sync` removes it. After this step, use `uv sync --inexact`.
 
 4. Create a `.env` file in the repository root. Data is read from `$ROOT/groups/grp_quant/database/$DATABASE`.
 
@@ -82,7 +74,7 @@ A run writes four files to the repository root:
 ### 5. Check the results
 Read the warnings printed by the run, then open both charts.
 
-- **Active risk** should be about 5%. If it isn't, adjust `constraints.risk_aversion` in `config.yaml` and run again. A higher value lowers active risk.
+- **Active risk** should match `constraints.target_active_risk`, because the optimizer solves to that tracking error. A lower target holds more names. See [tuning the active-risk target](docs/pipeline.md#tuning-the-active-risk-target).
 - **Skipped, no quote** should be 0. Anything skipped won't be traded, and the affected tickers are printed in the run's warnings.
 - **`orders.csv`** should have one row per order. A file with only a header means no orders were generated, usually because the market is closed.
 

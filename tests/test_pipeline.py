@@ -1,8 +1,10 @@
 import ast
 import csv
 import datetime as dt
+from dataclasses import replace
 from pathlib import Path
 
+import cvxpy as cp
 import numpy as np
 import polars as pl
 import pytest
@@ -12,7 +14,14 @@ from sf_trader.charts import save_order_chart, save_portfolio_chart
 from sf_trader.combine import combine_alphas
 from sf_trader.config import ConfigError, Constraints, OrderSettings, parse_config
 from sf_trader.ibkr import from_ibkr_symbol, to_ibkr_symbol
-from sf_trader.optimize import MaxWeight, build_constraints, clean_weights
+from sf_trader.data import FactorModel
+from sf_trader.optimize import (
+    MaxWeight,
+    benchmark_weights,
+    build_constraints,
+    clean_weights,
+    optimize_portfolio,
+)
 from sf_trader.metrics import (
     OrderMetrics,
     PortfolioMetrics,
@@ -84,7 +93,7 @@ def raw_config() -> dict:
         "combination_strategy": "equal_weight",
         "do_not_trade": ["AAA"],
         "universe": {"min_price": 5.0},
-        "constraints": {"long_only": True, "risk_aversion": 1.0},
+        "constraints": {"long_only": True, "target_active_risk": 0.05},
         "orders": {"limit_aggressiveness": 0.25, "min_trade_value": 50, "capital": "net_liq"},
         "ibkr": {"host": "127.0.0.1", "port": 7497, "client_id": 1},
     }
@@ -109,9 +118,11 @@ class TestConfig:
             {"orders": {"limit_aggressiveness": 2, "min_trade_value": 50, "capital": "net_liq"}},
             {"orders": {"limit_aggressiveness": 0.2, "min_trade_value": 50, "capital": "cash"}},
             {"orders": {"limit_aggressiveness": 0.2, "min_trade_value": 50, "capital": "net_liq", "refresh_aggressiveness": 2}},
-            {"constraints": {"risk_aversion": -1}},
-            {"constraints": {"risk_aversion": 1, "typo": True}},
-            {"constraints": {"risk_aversion": 1, "unit_beta": True, "zero_beta": True}},
+            {"constraints": {"target_active_risk": 0}},
+            {"constraints": {"target_active_risk": 5}},
+            {"constraints": {"target_active_risk": 0.05, "typo": True}},
+            {"constraints": {"risk_aversion": 1.5}},
+            {"constraints": {"target_active_risk": 0.05, "zero_beta": True}},
         ],
     )
     def test_invalid(self, change):
@@ -163,18 +174,78 @@ class TestCleanWeights:
         return pl.DataFrame({"barrid": ["A", "B", "C"], "weight": [0.6, 0.41, 0.00001]})
 
     def test_full_investment_restores_the_budget(self):
-        constraints = Constraints(risk_aversion=1.0, full_investment=True)
+        constraints = Constraints(target_active_risk=0.05, full_investment=True)
         cleaned = clean_weights(self.weights(), constraints)
         assert cleaned["barrid"].to_list() == ["A", "B"]
         assert cleaned["weight"].sum() == pytest.approx(1.0, abs=1e-4)
 
     def test_without_full_investment_only_rounds(self):
-        cleaned = clean_weights(self.weights(), Constraints(risk_aversion=1.0))
+        cleaned = clean_weights(self.weights(), Constraints(target_active_risk=0.05))
         assert cleaned["weight"].to_list() == [0.6, 0.41]
 
     def test_max_weight_constraint_is_built(self):
-        built = build_constraints(Constraints(risk_aversion=1.0, long_only=True, max_weight=0.02))
+        built = build_constraints(Constraints(target_active_risk=0.05, long_only=True, max_weight=0.02))
         assert MaxWeight(0.02) in built and len(built) == 2
+
+
+def optimizer_inputs(alphas: list[float], caps: list[float]) -> tuple[pl.DataFrame, FactorModel]:
+    """One market factor at 16% vol, unit betas and 30% specific vol."""
+    n = len(alphas)
+    frame = pl.DataFrame(
+        {
+            "barrid": [f"B{i:02d}" for i in range(n)],
+            "ticker": [f"T{i:02d}" for i in range(n)],
+            "combined_alpha": alphas,
+            "predicted_beta": [1.0] * n,
+            "market_cap": caps,
+            "price": [10.0] * n,
+        }
+    )
+    model = FactorModel(
+        exposures=np.ones((n, 1)),
+        covariance=np.array([[0.16**2]]),
+        specific_variance=np.full(n, 0.30**2),
+    )
+    return frame, model
+
+
+MANDATE = Constraints(
+    target_active_risk=0.02, long_only=True, full_investment=True, unit_beta=True
+)
+
+
+class TestOptimizer:
+    def test_benchmark_weights_are_cap_weights_over_tradeable_names(self):
+        frame = pl.DataFrame({"market_cap": [3.0, 1.0, None]})
+        assert benchmark_weights(frame).tolist() == pytest.approx([0.75, 0.25, 0.0])
+
+    def test_max_weight_caps_total_not_active_weight(self):
+        weights = cp.Variable(2)
+        constraint = MaxWeight(0.5)(weights, benchmark_weights=np.array([0.4, 0.6]))
+        weights.value = np.array([0.05, -0.15])
+        assert constraint.value()  # totals 0.45 and 0.45
+        weights.value = np.array([0.15, -0.15])
+        assert not constraint.value()  # first total is 0.55
+
+    def test_tilts_the_benchmark_instead_of_concentrating(self):
+        alphas = [0.02, 0.01, 0.0, -0.01, -0.005, 0.005, 0.0, 0.0, 0.0, -0.02]
+        frame, model = optimizer_inputs(alphas, [1.0] * 10)
+        result = optimize_portfolio(frame, model, MANDATE, capital=1_000_000.0)
+        weights = dict(zip(result.portfolio["barrid"], result.portfolio["weight"]))
+
+        # Zero-alpha names stay held near benchmark weight; overweights follow alpha.
+        assert len(weights) >= 9
+        assert weights["B00"] > weights["B01"] > 0.1 > weights.get("B03", 0.0)
+        assert sum(weights.values()) == pytest.approx(1.0, abs=1e-3)
+        assert result.predicted_active_risk == pytest.approx(0.02, rel=1e-3)
+        assert result.implied_risk_aversion > 0
+
+    def test_long_only_floors_underweights_at_zero(self):
+        frame, model = optimizer_inputs([0.5, 0.0, 0.0, -0.5], [1.0] * 4)
+        loose = replace(MANDATE, target_active_risk=0.5)
+        result = optimize_portfolio(frame, model, loose, capital=1_000_000.0)
+        assert "B03" not in result.portfolio["barrid"].to_list()
+        assert result.portfolio["weight"].min() >= 0
 
 
 class TestOrders:
